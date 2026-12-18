@@ -1,9 +1,9 @@
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import type { AIProvider, Message, MessageStatus } from '@/types/chat';
 
 export const GEMINI_PRIMARY_MODEL = 'gemini-4-hydrogen';
-export const GEMINI_FALLBACK_MODEL = 'gemini-3.8-flash';
-export const OPENROUTER_MODEL_1 = 'nvidia/nemotron-3-ultra-550b-a55b:free';
+export const GEMINI_FALLBACK_MODEL = 'gemini-2.5-flash-lite';
+export const OPENROUTER_MODEL_1 = 'openrouter/free';
 export const OPENROUTER_MODEL_2 = 'google/gemma-4-31b-it:free';
 
 export interface ProviderResponse {
@@ -15,6 +15,7 @@ export interface ProviderResponse {
 }
 
 const PROVIDER_TIMEOUT_MS = 25_000;
+const GEMINI_PRIMARY_TIMEOUT_MS = 12_000;
 const MAX_HISTORY_MESSAGES = 20;
 const OPENROUTER_API_URL = 'https://openrouter.ai/api/v1/chat/completions';
 
@@ -85,12 +86,30 @@ export async function callGemini(
     { role: 'user', parts: [{ text: prompt }] },
   ];
 
-  const modelsToTry = [GEMINI_PRIMARY_MODEL, GEMINI_FALLBACK_MODEL];
+  const modelsToTry = [
+    {
+      model: GEMINI_PRIMARY_MODEL,
+      timeoutMs: GEMINI_PRIMARY_TIMEOUT_MS,
+      config: {
+        thinkingConfig: {
+          thinkingLevel: ThinkingLevel.LOW,
+        },
+      },
+    },
+    {
+      model: GEMINI_FALLBACK_MODEL,
+      timeoutMs: PROVIDER_TIMEOUT_MS,
+      config: undefined,
+    },
+  ];
   let lastError: unknown;
   let lastModel = GEMINI_PRIMARY_MODEL;
 
-  for (const model of modelsToTry) {
-    const remainingMs = PROVIDER_TIMEOUT_MS - (Date.now() - startTime);
+  for (const attempt of modelsToTry) {
+    const remainingMs = Math.min(
+      attempt.timeoutMs,
+      PROVIDER_TIMEOUT_MS - (Date.now() - startTime)
+    );
     if (remainingMs <= 0) {
       lastError = new Error(
         `Request timed out after ${PROVIDER_TIMEOUT_MS / 1000}s`
@@ -98,24 +117,25 @@ export async function callGemini(
       break;
     }
 
-    lastModel = model;
+    lastModel = attempt.model;
     try {
       const response = await withTimeout(
         ai.models.generateContent({
-          model,
+          model: attempt.model,
           contents,
+          ...(attempt.config ? { config: attempt.config } : {}),
         }),
         remainingMs
       );
 
       const text = response.text?.trim();
       if (!text) {
-        throw new Error(`Empty response received from ${model}`);
+        throw new Error(`Empty response received from ${attempt.model}`);
       }
 
       return {
         provider: 'google',
-        model_name: model,
+        model_name: attempt.model,
         content: text,
         latency_ms: Date.now() - startTime,
         status: 'ok',
@@ -183,6 +203,7 @@ export async function callOpenRouter(
 
     const rawText = await response.text();
     let data: {
+      model?: string;
       choices?: Array<{ message?: { content?: string | null } }>;
       error?: { message?: string } | string;
     } | null = null;
@@ -208,7 +229,7 @@ export async function callOpenRouter(
 
     return {
       provider: providerTag,
-      model_name: modelId,
+      model_name: data?.model || modelId,
       content,
       latency_ms: Date.now() - startTime,
       status: 'ok',

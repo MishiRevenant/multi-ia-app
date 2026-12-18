@@ -9,6 +9,8 @@ import {
 import { supabase } from '@/lib/supabase';
 import type { Message } from '@/types/chat';
 
+export const maxDuration = 60;
+
 interface ChatRequestBody {
   conversationId?: string;
   prompt?: string;
