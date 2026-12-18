@@ -7,7 +7,6 @@ Sigue este flujo conversacional:
 - Cuando el usuario elija la opción de usar un modelo gratuito comercializable, explícale que el primer paso es entrenarlo o adaptarlo en su nivel MÁS BÁSICO (nada avanzado ni complejo todavía, solo lo fundamental para empezar rápido) y guíalo paso a paso haciéndole preguntas concretas en cada turno.`;
 
 export const GEMINI_PRIMARY_MODEL = 'gemini-3.5-flash-lite';
-export const GEMINI_FALLBACK_MODEL = 'gemini-3.8-flash';
 export const OPENROUTER_MODEL_1 = 'nvidia/nemotron-3.5-lightning:free';
 export const OPENROUTER_MODEL_2 = 'google/gemma-4-31b-it:free';
 
@@ -31,7 +30,9 @@ export interface ProviderResponse {
   status: MessageStatus;
 }
 
-const GEMINI_TIMEOUT_MS = 45_000;
+const GEMINI_TIMEOUT_MS = 25_000;
+const GEMINI_RETRY_DELAY_MS = 1_500;
+const GEMINI_MAX_OUTPUT_TOKENS = 1024;
 const OPENROUTER_TIMEOUT_MS = 45_000;
 const OPENROUTER_RETRY_DELAY_MS = 1_200;
 const MAX_HISTORY_MESSAGES = 20;
@@ -88,6 +89,58 @@ async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   }
 }
 
+function isRetryableGeminiError(error: unknown): boolean {
+  if (error instanceof TimeoutError) return false;
+  if (typeof error === 'object' && error !== null && 'status' in error) {
+    const status = Number((error as { status?: unknown }).status);
+    if (status === 429 || (status >= 500 && status < 600)) {
+      return true;
+    }
+  }
+  const message = getErrorMessage(error, GEMINI_TIMEOUT_MS);
+  return /\b(429|5\d{2})\b/.test(message) || /RESOURCE_EXHAUSTED|UNAVAILABLE|INTERNAL/i.test(message);
+}
+
+interface GeminiContent {
+  role: 'user' | 'model';
+  parts: Array<{ text: string }>;
+}
+
+function buildGeminiContents(history: Message[], prompt: string): GeminiContent[] {
+  const validMessages = history
+    .filter(
+      (msg) =>
+        msg.status !== 'error' &&
+        Boolean(msg.content?.trim()) &&
+        (msg.role === 'user' ||
+          (msg.role === 'assistant' && msg.provider === 'google'))
+    )
+    .slice(-MAX_HISTORY_MESSAGES);
+
+  const rawContents: GeminiContent[] = [
+    ...validMessages.map((msg) => ({
+      role: (msg.role === 'assistant' ? 'model' : 'user') as 'user' | 'model',
+      parts: [{ text: msg.content.trim() }],
+    })),
+    { role: 'user', parts: [{ text: prompt.trim() }] },
+  ];
+
+  const normalized: GeminiContent[] = [];
+  for (const item of rawContents) {
+    if (normalized.length === 0 && item.role === 'model') {
+      continue;
+    }
+    const prev = normalized[normalized.length - 1];
+    if (prev && prev.role === item.role) {
+      prev.parts[0].text = `${prev.parts[0].text}\n\n${item.parts[0].text}`;
+    } else {
+      normalized.push({ role: item.role, parts: [{ text: item.parts[0].text }] });
+    }
+  }
+
+  return normalized;
+}
+
 export async function callGemini(
   history: Message[],
   prompt: string
@@ -106,28 +159,20 @@ export async function callGemini(
   }
 
   const ai = new GoogleGenAI({ apiKey });
-  const providerHistory = getProviderHistory(history, 'google');
-  const contents = [
-    ...providerHistory.map((msg) => ({
-      role: msg.role === 'assistant' ? 'model' : 'user',
-      parts: [{ text: msg.content }],
-    })),
-    { role: 'user', parts: [{ text: prompt }] },
-  ];
+  const contents = buildGeminiContents(history, prompt);
 
-  const modelsToTry = [GEMINI_PRIMARY_MODEL, GEMINI_FALLBACK_MODEL];
   let lastError: unknown;
-  let lastModel = GEMINI_PRIMARY_MODEL;
+  const maxAttempts = 2;
 
-  for (const model of modelsToTry) {
-    lastModel = model;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
       const response = await withTimeout(
         ai.models.generateContent({
-          model,
+          model: GEMINI_PRIMARY_MODEL,
           contents,
           config: {
             systemInstruction: SYSTEM_PROMPT,
+            maxOutputTokens: GEMINI_MAX_OUTPUT_TOKENS,
           },
         }),
         GEMINI_TIMEOUT_MS
@@ -135,27 +180,29 @@ export async function callGemini(
 
       const text = response.text?.trim();
       if (!text) {
-        throw new Error(`Empty response received from ${model}`);
+        throw new Error(`Empty response received from ${GEMINI_PRIMARY_MODEL}`);
       }
 
       return {
         provider: 'google',
-        model_name: model,
+        model_name: GEMINI_PRIMARY_MODEL,
         content: text,
         latency_ms: Date.now() - startTime,
         status: 'ok',
       };
     } catch (error) {
       lastError = error;
-      if (error instanceof TimeoutError) {
-        break;
+      if (attempt < maxAttempts && isRetryableGeminiError(error)) {
+        await sleep(GEMINI_RETRY_DELAY_MS);
+        continue;
       }
+      break;
     }
   }
 
   return {
     provider: 'google',
-    model_name: lastModel,
+    model_name: GEMINI_PRIMARY_MODEL,
     content: getErrorMessage(lastError, GEMINI_TIMEOUT_MS),
     latency_ms: Date.now() - startTime,
     status: 'error',
