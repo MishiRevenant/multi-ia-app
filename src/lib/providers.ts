@@ -1,10 +1,22 @@
 import { GoogleGenAI } from '@google/genai';
 import type { AIProvider, Message, MessageStatus } from '@/types/chat';
 
-export const SYSTEM_PROMPT = `Eres un guía práctico para crear una IA desde cero. Responde siempre de forma clara, breve y paso a paso, sin abrumar con teoría avanzada.
+const BASE_SYSTEM_PROMPT = `Eres un guía práctico para crear una IA desde cero. Responde siempre de forma clara, breve y paso a paso, sin abrumar con teoría avanzada.
 Sigue este flujo conversacional:
 - Cuando el usuario pregunte cómo crear o tener una IA desde 0, preséntale de forma sencilla las opciones principales para que elija una: (1) conectar la API de una IA ya existente, (2) entrenar un modelo desde cero absoluto, o (3) tomar un modelo gratuito/open-source que se pueda comercializar y adaptarlo. Pregúntale cuál prefiere.
 - Cuando el usuario elija la opción de usar un modelo gratuito comercializable, explícale que el primer paso es entrenarlo o adaptarlo en su nivel MÁS BÁSICO (nada avanzado ni complejo todavía, solo lo fundamental para empezar rápido) y guíalo paso a paso haciéndole preguntas concretas en cada turno.`;
+
+export function getSystemPrompt(): string {
+  const fechaActual = new Intl.DateTimeFormat('es-PE', {
+    dateStyle: 'full',
+    timeStyle: 'short',
+    timeZone: 'America/Lima',
+  }).format(new Date());
+
+  return `${BASE_SYSTEM_PROMPT}
+
+Fecha y hora actual: ${fechaActual}. Usa siempre esta fecha real cuando el usuario pregunte por hoy o fechas recientes.`;
+}
 
 export const GEMINI_PRIMARY_MODEL = 'gemini-3.5-flash-lite';
 export const OPENROUTER_MODEL_1 = 'nvidia/nemotron-3.5-lightning:free';
@@ -160,6 +172,7 @@ export async function callGemini(
 
   const ai = new GoogleGenAI({ apiKey });
   const contents = buildGeminiContents(history, prompt);
+  const systemPrompt = getSystemPrompt();
 
   let lastError: unknown;
   const maxAttempts = 2;
@@ -171,7 +184,7 @@ export async function callGemini(
           model: GEMINI_PRIMARY_MODEL,
           contents,
           config: {
-            systemInstruction: SYSTEM_PROMPT,
+            systemInstruction: systemPrompt,
             maxOutputTokens: GEMINI_MAX_OUTPUT_TOKENS,
           },
         }),
@@ -230,7 +243,7 @@ export async function callOpenRouter(
 
   const providerHistory = getProviderHistory(history, providerTag);
   const messages = [
-    { role: 'system' as const, content: SYSTEM_PROMPT },
+    { role: 'system' as const, content: getSystemPrompt() },
     ...providerHistory.map((msg) => ({
       role: msg.role,
       content: msg.content,
