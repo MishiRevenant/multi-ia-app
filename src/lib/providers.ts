@@ -1,8 +1,8 @@
-import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import { GoogleGenAI } from '@google/genai';
 import type { AIProvider, Message, MessageStatus } from '@/types/chat';
 
-export const GEMINI_PRIMARY_MODEL = 'gemini-4-hydrogen';
-export const GEMINI_FALLBACK_MODEL = 'gemini-2.5-flash-lite';
+export const GEMINI_PRIMARY_MODEL = 'gemini-3.5-flash-lite';
+export const GEMINI_FALLBACK_MODEL = 'gemini-3.8-flash';
 export const OPENROUTER_MODEL_1 = 'openrouter/free';
 export const OPENROUTER_MODEL_2 = 'google/gemma-4-31b-it:free';
 
@@ -87,20 +87,8 @@ export async function callGemini(
   ];
 
   const modelsToTry = [
-    {
-      model: GEMINI_PRIMARY_MODEL,
-      timeoutMs: GEMINI_PRIMARY_TIMEOUT_MS,
-      config: {
-        thinkingConfig: {
-          thinkingLevel: ThinkingLevel.LOW,
-        },
-      },
-    },
-    {
-      model: GEMINI_FALLBACK_MODEL,
-      timeoutMs: PROVIDER_TIMEOUT_MS,
-      config: undefined,
-    },
+    { model: GEMINI_PRIMARY_MODEL, timeoutMs: GEMINI_PRIMARY_TIMEOUT_MS },
+    { model: GEMINI_FALLBACK_MODEL, timeoutMs: PROVIDER_TIMEOUT_MS },
   ];
   let lastError: unknown;
   let lastModel = GEMINI_PRIMARY_MODEL;
@@ -123,7 +111,6 @@ export async function callGemini(
         ai.models.generateContent({
           model: attempt.model,
           contents,
-          ...(attempt.config ? { config: attempt.config } : {}),
         }),
         remainingMs
       );
