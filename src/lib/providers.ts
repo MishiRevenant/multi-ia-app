@@ -3,8 +3,20 @@ import type { AIProvider, Message, MessageStatus } from '@/types/chat';
 
 export const GEMINI_PRIMARY_MODEL = 'gemini-3.5-flash-lite';
 export const GEMINI_FALLBACK_MODEL = 'gemini-3.8-flash';
-export const OPENROUTER_MODEL_1 = 'openrouter/free';
+export const OPENROUTER_MODEL_1 = 'nvidia/nemotron-3.5-lightning:free';
 export const OPENROUTER_MODEL_2 = 'google/gemma-4-31b-it:free';
+
+export const OPENROUTER_FALLBACK_MODELS: Record<
+  Extract<AIProvider, 'openrouter_1' | 'openrouter_2'>,
+  string[]
+> = {
+  openrouter_1: ['nvidia/nemotron-3.5-lightning:free', 'openrouter/free'],
+  openrouter_2: [
+    'google/gemma-4-31b-it:free',
+    'nvidia/nemotron-3.5-super-vl:free',
+    'openrouter/free',
+  ],
+};
 
 export interface ProviderResponse {
   provider: AIProvider;
@@ -16,13 +28,19 @@ export interface ProviderResponse {
 
 const PROVIDER_TIMEOUT_MS = 25_000;
 const GEMINI_PRIMARY_TIMEOUT_MS = 12_000;
+const OPENROUTER_TIMEOUT_MS = 45_000;
+const OPENROUTER_RETRY_DELAY_MS = 1_200;
 const MAX_HISTORY_MESSAGES = 20;
 const OPENROUTER_API_URL = 'https://openrouter.ai/api/v1/chat/completions';
 
-function getErrorMessage(error: unknown): string {
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function getErrorMessage(error: unknown, timeoutMs = PROVIDER_TIMEOUT_MS): string {
   if (error instanceof Error) {
     if (error.name === 'AbortError') {
-      return `Request timed out after ${PROVIDER_TIMEOUT_MS / 1000}s`;
+      return `Request timed out after ${timeoutMs / 1000}s`;
     }
     return error.message;
   }
@@ -160,76 +178,117 @@ export async function callOpenRouter(
     };
   }
 
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), PROVIDER_TIMEOUT_MS);
+  const providerHistory = getProviderHistory(history, providerTag);
+  const messages = [
+    ...providerHistory.map((msg) => ({
+      role: msg.role,
+      content: msg.content,
+    })),
+    { role: 'user' as const, content: prompt },
+  ];
 
-  try {
-    const providerHistory = getProviderHistory(history, providerTag);
-    const messages = [
-      ...providerHistory.map((msg) => ({
-        role: msg.role,
-        content: msg.content,
-      })),
-      { role: 'user' as const, content: prompt },
-    ];
+  const modelsToTry = Array.from(
+    new Set([modelId, ...OPENROUTER_FALLBACK_MODELS[providerTag]])
+  );
 
-    const response = await fetch(OPENROUTER_API_URL, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-        'HTTP-Referer': process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000',
-        'X-Title': 'Multi-IA Chat',
-      },
-      body: JSON.stringify({
-        model: modelId,
-        messages,
-      }),
-      signal: controller.signal,
-    });
+  let lastError: unknown;
+  let lastModel = modelId;
 
-    const rawText = await response.text();
-    let data: {
-      model?: string;
-      choices?: Array<{ message?: { content?: string | null } }>;
-      error?: { message?: string } | string;
-    } | null = null;
+  for (let i = 0; i < modelsToTry.length; i++) {
+    const currentModel = modelsToTry[i];
+    const hasNextModel = i < modelsToTry.length - 1;
+    const remainingMs = OPENROUTER_TIMEOUT_MS - (Date.now() - startTime);
+
+    if (remainingMs <= 0) {
+      lastError = new Error(
+        `Request timed out after ${OPENROUTER_TIMEOUT_MS / 1000}s`
+      );
+      break;
+    }
+
+    lastModel = currentModel;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), remainingMs);
 
     try {
-      data = rawText ? JSON.parse(rawText) : null;
-    } catch {
-      data = null;
-    }
+      const response = await fetch(OPENROUTER_API_URL, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+          'HTTP-Referer':
+            process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000',
+          'X-Title': 'Multi-IA Chat',
+        },
+        body: JSON.stringify({
+          model: currentModel,
+          messages,
+        }),
+        signal: controller.signal,
+      });
 
-    if (!response.ok) {
-      const apiError =
-        typeof data?.error === 'string'
-          ? data.error
-          : data?.error?.message || rawText || response.statusText;
-      throw new Error(`HTTP ${response.status}: ${apiError}`);
-    }
+      const rawText = await response.text();
+      let data: {
+        model?: string;
+        choices?: Array<{ message?: { content?: string | null } }>;
+        error?: { message?: string } | string;
+      } | null = null;
 
-    const content = data?.choices?.[0]?.message?.content?.trim();
-    if (!content) {
-      throw new Error(`Empty response received from ${modelId}`);
-    }
+      try {
+        data = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        data = null;
+      }
 
-    return {
-      provider: providerTag,
-      model_name: data?.model || modelId,
-      content,
-      latency_ms: Date.now() - startTime,
-      status: 'ok',
-    };
-  } catch (error) {
-    return {
-      provider: providerTag,
-      model_name: modelId,
-      content: getErrorMessage(error),
-      latency_ms: Date.now() - startTime,
-      status: 'error',
-    };
-  } finally {
-    clearTimeout(timeoutId);
+      if (!response.ok) {
+        const apiError =
+          typeof data?.error === 'string'
+            ? data.error
+            : data?.error?.message || rawText || response.statusText;
+        const statusError = new Error(`HTTP ${response.status}: ${apiError}`);
+        const isRetryable =
+          response.status === 429 ||
+          (response.status >= 500 && response.status < 600);
+
+        if (isRetryable && hasNextModel) {
+          lastError = statusError;
+          const timeLeftForRetry =
+            OPENROUTER_TIMEOUT_MS - (Date.now() - startTime);
+          if (timeLeftForRetry <= OPENROUTER_RETRY_DELAY_MS) {
+            break;
+          }
+          await sleep(OPENROUTER_RETRY_DELAY_MS);
+          continue;
+        }
+
+        throw statusError;
+      }
+
+      const content = data?.choices?.[0]?.message?.content?.trim();
+      if (!content) {
+        throw new Error(`Empty response received from ${currentModel}`);
+      }
+
+      return {
+        provider: providerTag,
+        model_name: data?.model || currentModel,
+        content,
+        latency_ms: Date.now() - startTime,
+        status: 'ok',
+      };
+    } catch (error) {
+      lastError = error;
+      break;
+    } finally {
+      clearTimeout(timeoutId);
+    }
   }
+
+  return {
+    provider: providerTag,
+    model_name: lastModel,
+    content: getErrorMessage(lastError, OPENROUTER_TIMEOUT_MS),
+    latency_ms: Date.now() - startTime,
+    status: 'error',
+  };
 }
