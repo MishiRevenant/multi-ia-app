@@ -1,6 +1,6 @@
 export type MessageRole = 'user' | 'assistant';
 
-export type AIProvider = 'google' | 'groq' | 'openrouter';
+export type AIProvider = 'google' | 'openrouter_1' | 'openrouter_2';
 
 export type MessageStatus = 'ok' | 'error';
 
@@ -21,4 +21,3 @@ export interface Message {
   status: MessageStatus;
   created_at: string;
 }
-
