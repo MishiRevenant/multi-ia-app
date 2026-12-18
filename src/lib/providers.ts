@@ -31,18 +31,24 @@ export interface ProviderResponse {
   status: MessageStatus;
 }
 
-const PROVIDER_TIMEOUT_MS = 25_000;
-const GEMINI_PRIMARY_TIMEOUT_MS = 12_000;
+const GEMINI_TIMEOUT_MS = 45_000;
 const OPENROUTER_TIMEOUT_MS = 45_000;
 const OPENROUTER_RETRY_DELAY_MS = 1_200;
 const MAX_HISTORY_MESSAGES = 20;
 const OPENROUTER_API_URL = 'https://openrouter.ai/api/v1/chat/completions';
 
+class TimeoutError extends Error {
+  constructor(ms: number) {
+    super(`Request timed out after ${ms / 1000}s`);
+    this.name = 'TimeoutError';
+  }
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function getErrorMessage(error: unknown, timeoutMs = PROVIDER_TIMEOUT_MS): string {
+function getErrorMessage(error: unknown, timeoutMs = GEMINI_TIMEOUT_MS): string {
   if (error instanceof Error) {
     if (error.name === 'AbortError') {
       return `Request timed out after ${timeoutMs / 1000}s`;
@@ -69,7 +75,7 @@ async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
 
   const timeoutPromise = new Promise<never>((_, reject) => {
     timeoutId = setTimeout(() => {
-      reject(new Error(`Request timed out after ${ms / 1000}s`));
+      reject(new TimeoutError(ms));
     }, ms);
   });
 
@@ -109,59 +115,48 @@ export async function callGemini(
     { role: 'user', parts: [{ text: prompt }] },
   ];
 
-  const modelsToTry = [
-    { model: GEMINI_PRIMARY_MODEL, timeoutMs: GEMINI_PRIMARY_TIMEOUT_MS },
-    { model: GEMINI_FALLBACK_MODEL, timeoutMs: PROVIDER_TIMEOUT_MS },
-  ];
+  const modelsToTry = [GEMINI_PRIMARY_MODEL, GEMINI_FALLBACK_MODEL];
   let lastError: unknown;
   let lastModel = GEMINI_PRIMARY_MODEL;
 
-  for (const attempt of modelsToTry) {
-    const remainingMs = Math.min(
-      attempt.timeoutMs,
-      PROVIDER_TIMEOUT_MS - (Date.now() - startTime)
-    );
-    if (remainingMs <= 0) {
-      lastError = new Error(
-        `Request timed out after ${PROVIDER_TIMEOUT_MS / 1000}s`
-      );
-      break;
-    }
-
-    lastModel = attempt.model;
+  for (const model of modelsToTry) {
+    lastModel = model;
     try {
       const response = await withTimeout(
         ai.models.generateContent({
-          model: attempt.model,
+          model,
           contents,
           config: {
             systemInstruction: SYSTEM_PROMPT,
           },
         }),
-        remainingMs
+        GEMINI_TIMEOUT_MS
       );
 
       const text = response.text?.trim();
       if (!text) {
-        throw new Error(`Empty response received from ${attempt.model}`);
+        throw new Error(`Empty response received from ${model}`);
       }
 
       return {
         provider: 'google',
-        model_name: attempt.model,
+        model_name: model,
         content: text,
         latency_ms: Date.now() - startTime,
         status: 'ok',
       };
     } catch (error) {
       lastError = error;
+      if (error instanceof TimeoutError) {
+        break;
+      }
     }
   }
 
   return {
     provider: 'google',
     model_name: lastModel,
-    content: getErrorMessage(lastError),
+    content: getErrorMessage(lastError, GEMINI_TIMEOUT_MS),
     latency_ms: Date.now() - startTime,
     status: 'error',
   };
