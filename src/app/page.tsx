@@ -68,6 +68,7 @@ export default function HomePage() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [loadingMessages, setLoadingMessages] = useState(false);
   const [sending, setSending] = useState(false);
+  const [retryingIds, setRetryingIds] = useState<Set<string>>(() => new Set());
   const [error, setError] = useState<string | null>(null);
 
   const selectRequestRef = useRef(0);
@@ -127,6 +128,19 @@ export default function HomePage() {
           (payload) => {
             const incoming = payload.new as Message;
             setMessages((prev) => mergeMessages(prev, [incoming]));
+          }
+        )
+        .on(
+          'postgres_changes',
+          {
+            event: 'UPDATE',
+            schema: 'public',
+            table: 'messages',
+            filter: `conversation_id=eq.${activeId}`,
+          },
+          (payload) => {
+            const updated = payload.new as Message;
+            setMessages((prev) => mergeMessages(prev, [updated]));
           }
         )
         .subscribe();
@@ -266,6 +280,50 @@ export default function HomePage() {
     }
   };
 
+  const handleRetry = async (message: Message) => {
+    if (!message.id || !message.conversation_id || !message.provider) return;
+
+    setError(null);
+    setRetryingIds((prev) => {
+      const next = new Set(prev);
+      next.add(message.id);
+      return next;
+    });
+
+    try {
+      const res = await fetch('/api/chat/retry', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          messageId: message.id,
+          conversationId: message.conversation_id,
+          provider: message.provider,
+        }),
+      });
+
+      const data = (await res.json()) as {
+        message?: Message;
+        error?: string;
+      };
+
+      if (!res.ok || !data.message) {
+        throw new Error(data.error ?? 'Error al reintentar el modelo');
+      }
+
+      setMessages((prev) => mergeMessages(prev, [data.message!]));
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Error al reintentar el modelo'
+      );
+    } finally {
+      setRetryingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(message.id);
+        return next;
+      });
+    }
+  };
+
   const handleExportJson = () => {
     if (messages.length === 0) return;
 
@@ -386,6 +444,8 @@ export default function HomePage() {
                     <ModelResponseGrid
                       responses={turn.responses}
                       loading={sending && isLastTurn}
+                      onRetry={handleRetry}
+                      retryingIds={retryingIds}
                     />
                   </div>
                 );

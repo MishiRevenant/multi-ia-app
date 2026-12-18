@@ -2,7 +2,7 @@
 
 import { useState } from 'react';
 import ReactMarkdown from 'react-markdown';
-import { AlertTriangle, Check, Clock, Copy } from 'lucide-react';
+import { AlertTriangle, Check, Clock, Copy, RotateCw } from 'lucide-react';
 import type { AIProvider, Message } from '@/types/chat';
 
 export interface ModelResponseGridProps {
@@ -10,6 +10,10 @@ export interface ModelResponseGridProps {
   responses: Message[];
   /** Mientras sea true, los proveedores sin respuesta muestran skeleton. */
   loading?: boolean;
+  /** Callback para reintentar una respuesta individual. */
+  onRetry?: (message: Message) => void | Promise<void>;
+  /** IDs de mensajes actualmente en estado de reintento. */
+  retryingIds?: ReadonlySet<string>;
 }
 
 const PROVIDERS: AIProvider[] = ['google', 'openrouter_1', 'openrouter_2'];
@@ -75,18 +79,29 @@ function ResponseCard({
   provider,
   message,
   loading,
+  onRetry,
+  isRetrying,
 }: {
   provider: AIProvider;
   message?: Message;
   loading: boolean;
+  onRetry?: (message: Message) => void | Promise<void>;
+  isRetrying: boolean;
 }) {
   const meta = PROVIDER_META[provider];
   const isError = message?.status === 'error';
+  const canRetry = Boolean(
+    onRetry &&
+      message &&
+      message.id &&
+      !message.id.startsWith('local-') &&
+      !loading
+  );
 
   return (
     <article
       className={`flex min-h-[10rem] flex-col rounded-xl border bg-zinc-900 ${
-        isError ? 'border-red-500/40' : 'border-zinc-800'
+        isError && !isRetrying ? 'border-red-500/40' : 'border-zinc-800'
       }`}
     >
       <header className="flex items-center gap-2 border-b border-zinc-800 px-3 py-2">
@@ -98,32 +113,58 @@ function ResponseCard({
         <span className="min-w-0 flex-1 truncate text-xs text-zinc-400">
           {message?.model_name ?? ''}
         </span>
-        {message?.latency_ms != null && (
+        {message?.latency_ms != null && !isRetrying && (
           <span className="flex items-center gap-1 text-[11px] text-zinc-500">
             <Clock size={11} />
             {message.latency_ms} ms
           </span>
         )}
-        {message && !isError && <CopyButton text={message.content} />}
+        {canRetry && message && (
+          <button
+            type="button"
+            onClick={() => void onRetry?.(message)}
+            disabled={isRetrying}
+            title="Reintentar este modelo"
+            aria-label="Reintentar este modelo"
+            className="rounded p-1.5 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <RotateCw size={14} className={isRetrying ? 'animate-spin' : ''} />
+          </button>
+        )}
+        {message && !isError && !isRetrying && <CopyButton text={message.content} />}
       </header>
 
       <div className="flex-1 overflow-x-auto p-3 text-sm leading-relaxed text-zinc-200">
-        {!message && loading && <Skeleton />}
-        {!message && !loading && (
+        {(isRetrying || (!message && loading)) && <Skeleton />}
+        {!isRetrying && !message && !loading && (
           <p className="text-xs text-zinc-600">Sin respuesta.</p>
         )}
-        {message && isError && (
-          <div className="flex items-start gap-2 text-red-300">
-            <AlertTriangle size={16} className="mt-0.5 shrink-0" />
-            <div>
-              <p className="text-xs font-medium">Error del modelo</p>
-              <p className="mt-1 break-words text-xs text-red-300/80">
-                {message.content}
-              </p>
+        {!isRetrying && message && isError && (
+          <div className="flex flex-col gap-3">
+            <div className="flex items-start gap-2 text-red-300">
+              <AlertTriangle size={16} className="mt-0.5 shrink-0" />
+              <div>
+                <p className="text-xs font-medium">Error del modelo</p>
+                <p className="mt-1 break-words text-xs text-red-300/80">
+                  {message.content}
+                </p>
+              </div>
             </div>
+            {canRetry && (
+              <div>
+                <button
+                  type="button"
+                  onClick={() => void onRetry?.(message)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-red-500/40 bg-red-500/10 px-2.5 py-1.5 text-xs font-medium text-red-200 hover:bg-red-500/20"
+                >
+                  <RotateCw size={12} />
+                  Reintentar
+                </button>
+              </div>
+            )}
           </div>
         )}
-        {message && !isError && (
+        {!isRetrying && message && !isError && (
           <div className="break-words [&_a]:text-blue-400 [&_a]:underline [&_code]:rounded [&_code]:bg-zinc-800 [&_code]:px-1 [&_code]:py-0.5 [&_code]:text-xs [&_h1]:mb-2 [&_h1]:text-lg [&_h1]:font-semibold [&_h2]:mb-2 [&_h2]:text-base [&_h2]:font-semibold [&_h3]:mb-1 [&_h3]:font-semibold [&_li]:mb-0.5 [&_ol]:mb-2 [&_ol]:list-decimal [&_ol]:pl-5 [&_p]:mb-2 [&_pre]:mb-2 [&_pre]:overflow-x-auto [&_pre]:rounded-lg [&_pre]:bg-zinc-950 [&_pre]:p-3 [&_pre_code]:bg-transparent [&_pre_code]:p-0 [&_ul]:mb-2 [&_ul]:list-disc [&_ul]:pl-5">
             <ReactMarkdown>{message.content}</ReactMarkdown>
           </div>
@@ -136,10 +177,13 @@ function ResponseCard({
 export default function ModelResponseGrid({
   responses,
   loading = false,
+  onRetry,
+  retryingIds,
 }: ModelResponseGridProps) {
   const [active, setActive] = useState<AIProvider>('google');
   const byProvider = (p: AIProvider) =>
     responses.find((r) => r.provider === p);
+  const activeMessage = byProvider(active);
 
   return (
     <section>
@@ -167,21 +211,28 @@ export default function ModelResponseGrid({
       <div className="md:hidden">
         <ResponseCard
           provider={active}
-          message={byProvider(active)}
+          message={activeMessage}
           loading={loading}
+          onRetry={onRetry}
+          isRetrying={Boolean(activeMessage && retryingIds?.has(activeMessage.id))}
         />
       </div>
 
       {/* Desktop: 3 columnas */}
       <div className="hidden gap-3 md:grid md:grid-cols-3">
-        {PROVIDERS.map((p) => (
-          <ResponseCard
-            key={p}
-            provider={p}
-            message={byProvider(p)}
-            loading={loading}
-          />
-        ))}
+        {PROVIDERS.map((p) => {
+          const msg = byProvider(p);
+          return (
+            <ResponseCard
+              key={p}
+              provider={p}
+              message={msg}
+              loading={loading}
+              onRetry={onRetry}
+              isRetrying={Boolean(msg && retryingIds?.has(msg.id))}
+            />
+          );
+        })}
       </div>
     </section>
   );
