@@ -1,21 +1,49 @@
 import { GoogleGenAI } from '@google/genai';
-import type { AIProvider, Message, MessageStatus } from '@/types/chat';
+import type { AIProvider, Message, MessageStatus, Project } from '@/types/chat';
 
 const BASE_SYSTEM_PROMPT = `Eres un guía práctico para crear una IA desde cero. Responde siempre de forma clara, breve y paso a paso, sin abrumar con teoría avanzada.
 Sigue este flujo conversacional:
 - Cuando el usuario pregunte cómo crear o tener una IA desde 0, preséntale de forma sencilla las opciones principales para que elija una: (1) conectar la API de una IA ya existente, (2) entrenar un modelo desde cero absoluto, o (3) tomar un modelo gratuito/open-source que se pueda comercializar y adaptarlo. Pregúntale cuál prefiere.
 - Cuando el usuario elija la opción de usar un modelo gratuito comercializable, explícale que el primer paso es entrenarlo o adaptarlo en su nivel MÁS BÁSICO (nada avanzado ni complejo todavía, solo lo fundamental para empezar rápido) y guíalo paso a paso haciéndole preguntas concretas en cada turno.`;
 
-export function getSystemPrompt(): string {
+export function getSystemPrompt(project?: Project | null): string {
   const fechaActual = new Intl.DateTimeFormat('es-PE', {
     dateStyle: 'full',
     timeStyle: 'short',
     timeZone: 'America/Lima',
   }).format(new Date());
 
-  return `${BASE_SYSTEM_PROMPT}
+  const dateInstruction = `Fecha y hora actual: ${fechaActual}. Usa siempre esta fecha real cuando el usuario pregunte por hoy o fechas recientes.`;
 
-Fecha y hora actual: ${fechaActual}. Usa siempre esta fecha real cuando el usuario pregunte por hoy o fechas recientes.`;
+  if (!project) {
+    return `${BASE_SYSTEM_PROMPT}\n\n${dateInstruction}`;
+  }
+
+  const sections: string[] = [];
+
+  const customInstructions = project.system_instructions?.trim();
+  if (customInstructions) {
+    sections.push(customInstructions);
+  } else {
+    sections.push(BASE_SYSTEM_PROMPT);
+  }
+
+  if (project.name?.trim()) {
+    sections.push(`Proyecto actual: ${project.name.trim()}`);
+  }
+
+  if (project.description?.trim()) {
+    sections.push(`Descripción del proyecto: ${project.description.trim()}`);
+  }
+
+  const contextNotes = project.context_notes?.trim();
+  if (contextNotes) {
+    sections.push(`Notas y contexto compartido del proyecto:\n${contextNotes}`);
+  }
+
+  sections.push(dateInstruction);
+
+  return sections.join('\n\n');
 }
 
 export const GEMINI_PRIMARY_MODEL = 'gemini-3.5-flash-lite';
@@ -155,7 +183,8 @@ function buildGeminiContents(history: Message[], prompt: string): GeminiContent[
 
 export async function callGemini(
   history: Message[],
-  prompt: string
+  prompt: string,
+  project?: Project | null
 ): Promise<ProviderResponse> {
   const startTime = Date.now();
   const apiKey = process.env.GEMINI_API_KEY;
@@ -172,7 +201,7 @@ export async function callGemini(
 
   const ai = new GoogleGenAI({ apiKey });
   const contents = buildGeminiContents(history, prompt);
-  const systemPrompt = getSystemPrompt();
+  const systemPrompt = getSystemPrompt(project);
 
   let lastError: unknown;
   const maxAttempts = 2;
@@ -226,7 +255,8 @@ export async function callOpenRouter(
   providerTag: Extract<AIProvider, 'openrouter_1' | 'openrouter_2'>,
   modelId: string,
   history: Message[],
-  prompt: string
+  prompt: string,
+  project?: Project | null
 ): Promise<ProviderResponse> {
   const startTime = Date.now();
   const apiKey = process.env.OPENROUTER_API_KEY;
@@ -243,7 +273,7 @@ export async function callOpenRouter(
 
   const providerHistory = getProviderHistory(history, providerTag);
   const messages = [
-    { role: 'system' as const, content: getSystemPrompt() },
+    { role: 'system' as const, content: getSystemPrompt(project) },
     ...providerHistory.map((msg) => ({
       role: msg.role,
       content: msg.content,

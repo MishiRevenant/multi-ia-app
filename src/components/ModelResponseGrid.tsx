@@ -2,7 +2,7 @@
 
 import { useState } from 'react';
 import ReactMarkdown from 'react-markdown';
-import { AlertTriangle, Check, Clock, Copy, RotateCw } from 'lucide-react';
+import { AlertTriangle, Check, Clock, Copy, RotateCw, Star } from 'lucide-react';
 import type { AIProvider, Message } from '@/types/chat';
 
 export interface ModelResponseGridProps {
@@ -14,6 +14,8 @@ export interface ModelResponseGridProps {
   onRetry?: (message: Message) => void | Promise<void>;
   /** IDs de mensajes actualmente en estado de reintento. */
   retryingIds?: ReadonlySet<string>;
+  /** Callback para marcar/desmarcar una respuesta como favorita. */
+  onToggleFavorite?: (message: Message) => void | Promise<void>;
 }
 
 const PROVIDERS: AIProvider[] = ['google', 'openrouter_1', 'openrouter_2'];
@@ -80,12 +82,14 @@ function ResponseCard({
   message,
   loading,
   onRetry,
+  onToggleFavorite,
   isRetrying,
 }: {
   provider: AIProvider;
   message?: Message;
   loading: boolean;
   onRetry?: (message: Message) => void | Promise<void>;
+  onToggleFavorite?: (message: Message) => void | Promise<void>;
   isRetrying: boolean;
 }) {
   const meta = PROVIDER_META[provider];
@@ -97,6 +101,17 @@ function ResponseCard({
       !message.id.startsWith('local-') &&
       !loading
   );
+
+  const canFavorite = Boolean(
+    onToggleFavorite &&
+      message &&
+      message.id &&
+      !message.id.startsWith('local-') &&
+      !isError &&
+      !isRetrying &&
+      !loading
+  );
+  const isFavorite = Boolean(message?.is_favorite);
 
   return (
     <article
@@ -118,6 +133,22 @@ function ResponseCard({
             <Clock size={11} />
             {message.latency_ms} ms
           </span>
+        )}
+        {canFavorite && message && (
+          <button
+            type="button"
+            onClick={() => void onToggleFavorite?.(message)}
+            title={isFavorite ? 'Quitar de favoritas' : 'Marcar como mejor respuesta'}
+            aria-label={isFavorite ? 'Quitar de favoritas' : 'Marcar como favorita'}
+            aria-pressed={isFavorite}
+            className={`rounded p-1.5 hover:bg-zinc-800 ${
+              isFavorite
+                ? 'text-yellow-400 hover:text-yellow-300'
+                : 'text-zinc-500 hover:text-yellow-300'
+            }`}
+          >
+            <Star size={14} className={isFavorite ? 'fill-yellow-400' : ''} />
+          </button>
         )}
         {canRetry && message && (
           <button
@@ -179,6 +210,7 @@ export default function ModelResponseGrid({
   loading = false,
   onRetry,
   retryingIds,
+  onToggleFavorite,
 }: ModelResponseGridProps) {
   const [active, setActive] = useState<AIProvider>('google');
   const byProvider = (p: AIProvider) =>
@@ -214,6 +246,7 @@ export default function ModelResponseGrid({
           message={activeMessage}
           loading={loading}
           onRetry={onRetry}
+          onToggleFavorite={onToggleFavorite}
           isRetrying={Boolean(activeMessage && retryingIds?.has(activeMessage.id))}
         />
       </div>
@@ -229,6 +262,7 @@ export default function ModelResponseGrid({
               message={msg}
               loading={loading}
               onRetry={onRetry}
+              onToggleFavorite={onToggleFavorite}
               isRetrying={Boolean(msg && retryingIds?.has(msg.id))}
             />
           );

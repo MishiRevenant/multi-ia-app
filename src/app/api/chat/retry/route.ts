@@ -7,7 +7,7 @@ import {
   type ProviderResponse,
 } from '@/lib/providers';
 import { supabase } from '@/lib/supabase';
-import type { AIProvider, Message } from '@/types/chat';
+import type { AIProvider, Message, Project } from '@/types/chat';
 
 export const maxDuration = 60;
 
@@ -26,15 +26,28 @@ interface RetryRequestBody {
 function callSingleProvider(
   provider: AIProvider,
   history: Message[],
-  prompt: string
+  prompt: string,
+  project?: Project | null
 ): Promise<ProviderResponse> {
   switch (provider) {
     case 'google':
-      return callGemini(history, prompt);
+      return callGemini(history, prompt, project);
     case 'openrouter_1':
-      return callOpenRouter('openrouter_1', OPENROUTER_MODEL_1, history, prompt);
+      return callOpenRouter(
+        'openrouter_1',
+        OPENROUTER_MODEL_1,
+        history,
+        prompt,
+        project
+      );
     case 'openrouter_2':
-      return callOpenRouter('openrouter_2', OPENROUTER_MODEL_2, history, prompt);
+      return callOpenRouter(
+        'openrouter_2',
+        OPENROUTER_MODEL_2,
+        history,
+        prompt,
+        project
+      );
   }
 }
 
@@ -57,20 +70,36 @@ export async function POST(request: Request) {
       );
     }
 
-    const { data: rows, error: fetchError } = await supabase
-      .from('messages')
-      .select('*')
-      .eq('conversation_id', conversationId)
-      .order('created_at', { ascending: true });
+    const [convResult, messagesResult] = await Promise.all([
+      supabase
+        .from('conversations')
+        .select('project_id')
+        .eq('id', conversationId)
+        .maybeSingle(),
+      supabase
+        .from('messages')
+        .select('*')
+        .eq('conversation_id', conversationId)
+        .order('created_at', { ascending: true }),
+    ]);
 
-    if (fetchError) {
+    if (convResult.error) {
       return NextResponse.json(
-        { error: `Failed to load conversation messages: ${fetchError.message}` },
+        { error: `Failed to load conversation: ${convResult.error.message}` },
         { status: 500 }
       );
     }
 
-    const allMessages = (rows ?? []) as Message[];
+    if (messagesResult.error) {
+      return NextResponse.json(
+        {
+          error: `Failed to load conversation messages: ${messagesResult.error.message}`,
+        },
+        { status: 500 }
+      );
+    }
+
+    const allMessages = (messagesResult.data ?? []) as Message[];
     const targetIndex = allMessages.findIndex((msg) => msg.id === messageId);
 
     if (targetIndex === -1) {
@@ -98,10 +127,30 @@ export async function POST(request: Request) {
     const promptMessage = allMessages[promptIndex];
     const historyBeforePrompt = allMessages.slice(0, promptIndex);
 
+    let project: Project | null = null;
+    const projectId = (convResult.data?.project_id as string | null) ?? null;
+    if (projectId) {
+      const { data: projectData, error: projectError } = await supabase
+        .from('projects')
+        .select('*')
+        .eq('id', projectId)
+        .maybeSingle();
+
+      if (projectError) {
+        return NextResponse.json(
+          { error: `Failed to load project context: ${projectError.message}` },
+          { status: 500 }
+        );
+      }
+
+      project = (projectData as Project | null) ?? null;
+    }
+
     const result = await callSingleProvider(
       provider,
       historyBeforePrompt,
-      promptMessage.content
+      promptMessage.content,
+      project
     );
 
     const { data: updatedMessage, error: updateError } = await supabase

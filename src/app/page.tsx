@@ -1,12 +1,13 @@
 'use client';
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Download, Sparkles } from 'lucide-react';
+import { Download, Folder, Settings, Sparkles } from 'lucide-react';
 import ChatInput from '@/components/ChatInput';
 import ModelResponseGrid from '@/components/ModelResponseGrid';
+import ProjectModal, { type ProjectFormValues } from '@/components/ProjectModal';
 import Sidebar from '@/components/Sidebar';
 import { supabase } from '@/lib/supabase';
-import type { Conversation, Message } from '@/types/chat';
+import type { Conversation, Message, Project } from '@/types/chat';
 
 interface ChatTurn {
   userMessage: Message;
@@ -62,10 +63,14 @@ function groupMessagesIntoTurns(messages: Message[]): ChatTurn[] {
 }
 
 export default function HomePage() {
+  const [projects, setProjects] = useState<Project[]>([]);
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [projectModalOpen, setProjectModalOpen] = useState(false);
+  const [editingProject, setEditingProject] = useState<Project | null>(null);
   const [loadingMessages, setLoadingMessages] = useState(false);
   const [sending, setSending] = useState(false);
   const [retryingIds, setRetryingIds] = useState<Set<string>>(() => new Set());
@@ -79,30 +84,53 @@ export default function HomePage() {
     [conversations, activeId]
   );
 
+  const activeProject = useMemo(
+    () => projects.find((p) => p.id === activeProjectId) ?? null,
+    [projects, activeProjectId]
+  );
+
   const turns = useMemo(() => groupMessagesIntoTurns(messages), [messages]);
 
-  // 1. Cargar historial de conversaciones al iniciar
+  // 1. Cargar proyectos y conversaciones en paralelo al iniciar
   useEffect(() => {
     let cancelled = false;
 
-    async function loadConversations() {
+    async function loadInitialData() {
       try {
-        const res = await fetch('/api/conversations');
-        if (!res.ok) throw new Error('No se pudieron cargar las conversaciones');
-        const data = (await res.json()) as { conversations?: Conversation[] };
+        const [projectsRes, conversationsRes] = await Promise.all([
+          fetch('/api/projects'),
+          fetch('/api/conversations'),
+        ]);
+
+        if (!projectsRes.ok) {
+          throw new Error('No se pudieron cargar los proyectos');
+        }
+        if (!conversationsRes.ok) {
+          throw new Error('No se pudieron cargar las conversaciones');
+        }
+
+        const [projectsData, conversationsData] = (await Promise.all([
+          projectsRes.json(),
+          conversationsRes.json(),
+        ])) as [
+          { projects?: Project[] },
+          { conversations?: Conversation[] },
+        ];
+
         if (!cancelled) {
-          setConversations(data.conversations ?? []);
+          setProjects(projectsData.projects ?? []);
+          setConversations(conversationsData.conversations ?? []);
         }
       } catch (err) {
         if (!cancelled) {
           setError(
-            err instanceof Error ? err.message : 'Error cargando conversaciones'
+            err instanceof Error ? err.message : 'Error cargando datos iniciales'
           );
         }
       }
     }
 
-    void loadConversations();
+    void loadInitialData();
 
     return () => {
       cancelled = true;
@@ -163,8 +191,9 @@ export default function HomePage() {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length, sending]);
 
-  const handleNewChat = () => {
+  const handleNewChat = (projectId?: string | null) => {
     setActiveId(null);
+    setActiveProjectId(projectId ?? null);
     setMessages([]);
     setError(null);
   };
@@ -174,7 +203,9 @@ export default function HomePage() {
     if (id === activeId) return;
 
     const requestId = ++selectRequestRef.current;
+    const selectedConv = conversations.find((c) => c.id === id);
     setActiveId(id);
+    setActiveProjectId(selectedConv?.project_id ?? null);
     setMessages([]);
     setLoadingMessages(true);
     setError(null);
@@ -182,8 +213,14 @@ export default function HomePage() {
     try {
       const res = await fetch(`/api/conversations/${id}`);
       if (!res.ok) throw new Error('No se pudo cargar la conversación');
-      const data = (await res.json()) as { messages?: Message[] };
+      const data = (await res.json()) as {
+        conversation?: Conversation;
+        messages?: Message[];
+      };
       if (selectRequestRef.current === requestId) {
+        if (data.conversation) {
+          setActiveProjectId(data.conversation.project_id ?? null);
+        }
         setMessages(data.messages ?? []);
       }
     } catch (err) {
@@ -194,6 +231,168 @@ export default function HomePage() {
       if (selectRequestRef.current === requestId) {
         setLoadingMessages(false);
       }
+    }
+  };
+
+  const handleRenameConversation = async (id: string, title: string) => {
+    const previous = conversations;
+    setConversations((prev) =>
+      prev.map((c) => (c.id === id ? { ...c, title } : c))
+    );
+
+    try {
+      const res = await fetch(`/api/conversations/${id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title }),
+      });
+
+      const data = (await res.json()) as {
+        conversation?: Conversation;
+        error?: string;
+      };
+
+      if (!res.ok || !data.conversation) {
+        throw new Error(data.error ?? 'No se pudo renombrar la conversación');
+      }
+
+      setConversations((prev) =>
+        prev.map((c) => (c.id === id ? data.conversation! : c))
+      );
+    } catch (err) {
+      setConversations(previous);
+      setError(
+        err instanceof Error ? err.message : 'Error renombrando conversación'
+      );
+    }
+  };
+
+  const handleOpenCreateProject = () => {
+    setEditingProject(null);
+    setProjectModalOpen(true);
+  };
+
+  const handleOpenEditProject = (project: Project) => {
+    setEditingProject(project);
+    setProjectModalOpen(true);
+  };
+
+  const handleCloseProjectModal = () => {
+    setProjectModalOpen(false);
+    setEditingProject(null);
+  };
+
+  const handleSaveProject = async (values: ProjectFormValues) => {
+    setError(null);
+    try {
+      if (editingProject) {
+        const res = await fetch(`/api/projects/${editingProject.id}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(values),
+        });
+        const data = (await res.json()) as {
+          project?: Project;
+          error?: string;
+        };
+        if (!res.ok || !data.project) {
+          throw new Error(data.error ?? 'No se pudo actualizar el proyecto');
+        }
+        setProjects((prev) =>
+          prev.map((p) => (p.id === data.project!.id ? data.project! : p))
+        );
+      } else {
+        const res = await fetch('/api/projects', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(values),
+        });
+        const data = (await res.json()) as {
+          project?: Project;
+          error?: string;
+        };
+        if (!res.ok || !data.project) {
+          throw new Error(data.error ?? 'No se pudo crear el proyecto');
+        }
+        setProjects((prev) => [data.project!, ...prev]);
+        if (!activeId) {
+          setActiveProjectId(data.project.id);
+        }
+      }
+      handleCloseProjectModal();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Error guardando el proyecto'
+      );
+    }
+  };
+
+  const handleDeleteProject = async (project: Project) => {
+    setError(null);
+    try {
+      const res = await fetch(`/api/projects/${project.id}`, {
+        method: 'DELETE',
+      });
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(data.error ?? 'No se pudo eliminar el proyecto');
+      }
+
+      setProjects((prev) => prev.filter((p) => p.id !== project.id));
+      setConversations((prev) =>
+        prev.map((c) =>
+          c.project_id === project.id ? { ...c, project_id: null } : c
+        )
+      );
+      if (activeProjectId === project.id) {
+        setActiveProjectId(null);
+      }
+      handleCloseProjectModal();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Error eliminando el proyecto'
+      );
+    }
+  };
+
+  const handleToggleFavorite = async (message: Message) => {
+    if (!message.id || message.id.startsWith('local-')) return;
+
+    const nextFavorite = !Boolean(message.is_favorite);
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.id === message.id ? { ...m, is_favorite: nextFavorite } : m
+      )
+    );
+
+    try {
+      const res = await fetch(`/api/messages/${message.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ is_favorite: nextFavorite }),
+      });
+
+      const data = (await res.json()) as {
+        message?: Message;
+        error?: string;
+      };
+
+      if (!res.ok || !data.message) {
+        throw new Error(data.error ?? 'No se pudo actualizar favorito');
+      }
+
+      setMessages((prev) => mergeMessages(prev, [data.message!]));
+    } catch (err) {
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === message.id
+            ? { ...m, is_favorite: Boolean(message.is_favorite) }
+            : m
+        )
+      );
+      setError(
+        err instanceof Error ? err.message : 'Error actualizando favorito'
+      );
     }
   };
 
@@ -239,6 +438,7 @@ export default function HomePage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           conversationId: activeId ?? undefined,
+          projectId: activeId ? undefined : activeProjectId,
           prompt,
         }),
       });
@@ -266,6 +466,7 @@ export default function HomePage() {
         const newConv: Conversation = {
           id: data.conversationId,
           title: prompt.slice(0, 50),
+          project_id: activeProjectId,
           created_at: data.userMessage.created_at,
         };
         setConversations((prev) =>
@@ -327,13 +528,35 @@ export default function HomePage() {
   const handleExportJson = () => {
     if (messages.length === 0) return;
 
+    const favoriteResponses = turns.flatMap((turn, index) =>
+      turn.responses
+        .filter((r) => Boolean(r.is_favorite))
+        .map((r) => ({
+          turn: index + 1,
+          id: r.id,
+          provider: r.provider,
+          model_name: r.model_name,
+        }))
+    );
+
     const payload = {
       exported_at: new Date().toISOString(),
+      project: activeProject
+        ? {
+            id: activeProject.id,
+            name: activeProject.name,
+            description: activeProject.description,
+            system_instructions: activeProject.system_instructions,
+            context_notes: activeProject.context_notes,
+          }
+        : null,
       conversation: activeConversation ?? {
         id: activeId,
         title: 'Conversación actual',
+        project_id: activeProjectId,
         created_at: messages[0]?.created_at ?? null,
       },
+      favorite_responses: favoriteResponses,
       turns: turns.map((turn, index) => ({
         turn: index + 1,
         prompt: turn.userMessage.content,
@@ -344,6 +567,7 @@ export default function HomePage() {
           model_name: r.model_name,
           latency_ms: r.latency_ms,
           status: r.status,
+          is_favorite: Boolean(r.is_favorite),
           content: r.content,
           created_at: r.created_at,
         })),
@@ -367,21 +591,42 @@ export default function HomePage() {
     <div className="flex h-dvh overflow-hidden bg-zinc-950 text-zinc-100">
       <Sidebar
         conversations={conversations}
+        projects={projects}
         activeId={activeId}
         isOpen={sidebarOpen}
         onToggle={() => setSidebarOpen((open) => !open)}
         onNewChat={handleNewChat}
         onSelect={handleSelect}
         onDelete={handleDelete}
+        onRename={handleRenameConversation}
+        onCreateProject={handleOpenCreateProject}
+        onEditProject={handleOpenEditProject}
       />
 
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="flex h-14 shrink-0 items-center justify-between border-b border-zinc-800 bg-zinc-950/90 px-4 pl-14 md:pl-6">
+        <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-zinc-800 bg-zinc-950/90 px-4 pl-14 md:pl-6">
           <div className="flex min-w-0 items-center gap-2">
             <Sparkles size={16} className="shrink-0 text-zinc-400" />
             <h1 className="truncate text-sm font-medium text-zinc-200">
               {activeConversation?.title || 'Nuevo Chat Multi-IA'}
             </h1>
+            {activeProject && (
+              <div className="hidden min-w-0 items-center gap-1.5 rounded-full border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-300 sm:flex">
+                <Folder size={12} className="shrink-0 text-zinc-400" />
+                <span className="max-w-[12rem] truncate font-medium">
+                  {activeProject.name}
+                </span>
+                <span className="text-zinc-700">·</span>
+                <button
+                  type="button"
+                  onClick={() => handleOpenEditProject(activeProject)}
+                  className="inline-flex shrink-0 items-center gap-1 text-zinc-400 hover:text-zinc-100"
+                >
+                  <Settings size={11} />
+                  Editar contexto
+                </button>
+              </div>
+            )}
           </div>
 
           <button
@@ -394,6 +639,23 @@ export default function HomePage() {
             Exportar JSON
           </button>
         </header>
+
+        {activeProject && (
+          <div className="flex items-center justify-between gap-2 border-b border-zinc-800/80 bg-zinc-900/60 px-4 py-1.5 text-xs text-zinc-300 sm:hidden">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <Folder size={12} className="shrink-0 text-zinc-400" />
+              <span className="truncate font-medium">{activeProject.name}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => handleOpenEditProject(activeProject)}
+              className="inline-flex shrink-0 items-center gap-1 text-zinc-400 hover:text-zinc-100"
+            >
+              <Settings size={11} />
+              Editar contexto
+            </button>
+          </div>
+        )}
 
         {error && (
           <div className="border-b border-red-500/30 bg-red-500/10 px-4 py-2 text-xs text-red-300">
@@ -446,6 +708,7 @@ export default function HomePage() {
                       loading={sending && isLastTurn}
                       onRetry={handleRetry}
                       retryingIds={retryingIds}
+                      onToggleFavorite={handleToggleFavorite}
                     />
                   </div>
                 );
@@ -457,6 +720,14 @@ export default function HomePage() {
 
         <ChatInput onSend={handleSend} loading={sending} />
       </div>
+
+      <ProjectModal
+        isOpen={projectModalOpen}
+        project={editingProject}
+        onClose={handleCloseProjectModal}
+        onSave={handleSaveProject}
+        onDelete={handleDeleteProject}
+      />
     </div>
   );
 }

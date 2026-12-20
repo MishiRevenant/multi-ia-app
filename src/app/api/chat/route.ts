@@ -7,12 +7,13 @@ import {
   type ProviderResponse,
 } from '@/lib/providers';
 import { supabase } from '@/lib/supabase';
-import type { Message } from '@/types/chat';
+import type { Message, Project } from '@/types/chat';
 
 export const maxDuration = 60;
 
 interface ChatRequestBody {
   conversationId?: string;
+  projectId?: string | null;
   prompt?: string;
 }
 
@@ -34,14 +35,19 @@ export async function POST(request: Request) {
         ? body.conversationId.trim()
         : undefined;
 
+    let projectId: string | null =
+      typeof body.projectId === 'string' && body.projectId.trim()
+        ? body.projectId.trim()
+        : null;
+
     let history: Message[] = [];
 
     if (!conversationId) {
       const title = trimmedPrompt.slice(0, 50);
       const { data: conversation, error: convError } = await supabase
         .from('conversations')
-        .insert({ title })
-        .select('id')
+        .insert({ title, project_id: projectId })
+        .select('id, project_id')
         .single();
 
       if (convError || !conversation) {
@@ -54,23 +60,61 @@ export async function POST(request: Request) {
       }
 
       conversationId = conversation.id as string;
+      projectId = (conversation.project_id as string | null) ?? null;
     } else {
-      const { data: existingMessages, error: historyError } = await supabase
-        .from('messages')
-        .select('*')
-        .eq('conversation_id', conversationId)
-        .order('created_at', { ascending: true });
+      const [convResult, historyResult] = await Promise.all([
+        supabase
+          .from('conversations')
+          .select('project_id')
+          .eq('id', conversationId)
+          .maybeSingle(),
+        supabase
+          .from('messages')
+          .select('*')
+          .eq('conversation_id', conversationId)
+          .order('created_at', { ascending: true }),
+      ]);
 
-      if (historyError) {
+      if (convResult.error) {
         return NextResponse.json(
           {
-            error: `Failed to load conversation history: ${historyError.message}`,
+            error: `Failed to load conversation: ${convResult.error.message}`,
           },
           { status: 500 }
         );
       }
 
-      history = (existingMessages ?? []) as Message[];
+      if (historyResult.error) {
+        return NextResponse.json(
+          {
+            error: `Failed to load conversation history: ${historyResult.error.message}`,
+          },
+          { status: 500 }
+        );
+      }
+
+      projectId = (convResult.data?.project_id as string | null) ?? null;
+      history = (historyResult.data ?? []) as Message[];
+    }
+
+    let project: Project | null = null;
+    if (projectId) {
+      const { data: projectData, error: projectError } = await supabase
+        .from('projects')
+        .select('*')
+        .eq('id', projectId)
+        .maybeSingle();
+
+      if (projectError) {
+        return NextResponse.json(
+          {
+            error: `Failed to load project context: ${projectError.message}`,
+          },
+          { status: 500 }
+        );
+      }
+
+      project = (projectData as Project | null) ?? null;
     }
 
     const { data: userMessage, error: userMsgError } = await supabase
@@ -125,12 +169,24 @@ export async function POST(request: Request) {
     };
 
     const settledResults = await Promise.allSettled([
-      runAndPersist(callGemini(history, trimmedPrompt)),
+      runAndPersist(callGemini(history, trimmedPrompt, project)),
       runAndPersist(
-        callOpenRouter('openrouter_1', OPENROUTER_MODEL_1, history, trimmedPrompt)
+        callOpenRouter(
+          'openrouter_1',
+          OPENROUTER_MODEL_1,
+          history,
+          trimmedPrompt,
+          project
+        )
       ),
       runAndPersist(
-        callOpenRouter('openrouter_2', OPENROUTER_MODEL_2, history, trimmedPrompt)
+        callOpenRouter(
+          'openrouter_2',
+          OPENROUTER_MODEL_2,
+          history,
+          trimmedPrompt,
+          project
+        )
       ),
     ]);
 
